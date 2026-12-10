@@ -628,7 +628,9 @@ internal abstract class MadaraParser(
 		val alt = doc.body().select(selectAlt).firstOrNull()?.tableValue()?.textOrNull()
 
 		manga.copy(
-			title = doc.selectFirst("h1")?.textOrNull() ?: manga.title,
+			// Madara themes can render badges ("18+", "NEW", "Weekly") as spans inside the title h1; drop them.
+			title = doc.selectFirst("h1")?.clone()?.apply { select("span.manga-title-badges").remove() }
+				?.textOrNull() ?: manga.title,
 			url = href,
 			publicUrl = href.toAbsoluteUrl(domain),
 			tags = doc.body().select(selectGenre).mapToSet { a -> createMangaTag(a) }.filterNotNull().toSet(),

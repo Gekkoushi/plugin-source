@@ -9,15 +9,18 @@ import tsuki.model.Manga
 import tsuki.model.MangaChapter
 import tsuki.model.MangaPage
 import tsuki.model.MangaParserSource
+import tsuki.model.MangaTag
 import tsuki.network.CommonHeaders
 import tsuki.site.madara.MadaraParser
 import tsuki.util.attrAsRelativeUrl
 import tsuki.util.generateUid
 import tsuki.util.mapChapters
+import tsuki.util.mapNotNullToSet
 import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.selectFirstOrThrow
 import tsuki.util.toAbsoluteUrl
+import tsuki.util.toTitleCase
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -28,8 +31,27 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 	override val datePattern = "MMMM d, yyyy"
 	override val tagPrefix = "manga-genres/"
 	override val listUrl = "catalogues/"
-	override val selectTestAsync = "#manga-chapters-holder li.wp-manga-chapter"
-	override val selectChapter = "li.wp-manga-chapter, div.chapter-item"
+	// The site's own chapter list (div.ori-chl-row) is rendered in full on the title page;
+	// its /ajax/chapters/ endpoint now answers 403.
+	override val selectTestAsync = "div.ori-chl-row, #manga-chapters-holder li.wp-manga-chapter"
+	override val selectChapter = "div.ori-chl-row, li.wp-manga-chapter, div.chapter-item"
+
+	// The reader now sits in main.ori-lec-scene instead of div.main-col-inner.
+	override val selectBodyPage = "div.reading-content"
+
+	// The catalogue's genre filter is a checkbox list; the values are the manga-genres/ slugs.
+	override suspend fun fetchAvailableTags(): Set<MangaTag> {
+		val doc = webClient.httpGet("https://$domain/$listUrl").parseHtml()
+		val labels = doc.select("#ori-f-genres label.ori-fcheck")
+		if (labels.isEmpty()) {
+			return super.fetchAvailableTags()
+		}
+		return labels.mapNotNullToSet { label ->
+			val key = label.selectFirst("input")?.attr("value")?.trim()?.ifEmpty { null } ?: return@mapNotNullToSet null
+			val title = label.selectFirst(".ori-flabel")?.text()?.trim()?.ifEmpty { null } ?: return@mapNotNullToSet null
+			MangaTag(key = key, title = title.toTitleCase(sourceLocale), source = source)
+		}
+	}
 
 	private val chapterDateFormatFr = ThreadLocal.withInitial { SimpleDateFormat(datePattern, sourceLocale) }
 	private val chapterDateFormatFrDayFirst = ThreadLocal.withInitial { SimpleDateFormat("d MMMM yyyy", sourceLocale) }
@@ -106,6 +128,9 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 
 	private fun parseChapterList(items: List<Element>, sourceOrderFallback: Boolean): List<MangaChapter> {
 		return items.mapChapters(reversed = true) { i, li ->
+			if (li.hasClass("ori-chl-row")) {
+				return@mapChapters parseOriRow(li, fallbackNumber = if (sourceOrderFallback) i + 1f else 0f)
+			}
 			val a = li.selectFirstOrThrow("a")
 			val href = a.attrAsRelativeUrl("href")
 			val chapterTitle = (a.selectFirst("p")?.text() ?: a.ownText()).trim().ifEmpty { null }
@@ -123,6 +148,32 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 				branch = null,
 			)
 		}
+	}
+
+	// <div class="ori-chl-row" data-nom="chapitre 3" data-num="3" ...>
+	//   <a class="ori-chl-corps" href="..."><span class="ori-chl-nom-long">Chapitre 3</span>...</a>
+	//   <span class="ori-chl-date" data-ts="1796921881" title="10 décembre 2026">...</span>
+	private fun parseOriRow(row: Element, fallbackNumber: Float): MangaChapter {
+		val a = row.selectFirst("a.ori-chl-corps") ?: row.selectFirstOrThrow("a")
+		val href = a.attrAsRelativeUrl("href")
+		val chapterTitle = row.selectFirst(".ori-chl-nom-long")?.text()?.trim()?.ifEmpty { null }
+			?: row.attr("data-nom").trim().ifEmpty { null }
+		val number = row.attr("data-num").replace(',', '.').toFloatOrNull()
+			?: parseChapterNumber(chapterTitle, href, fallbackNumber)
+		val dateEl = row.selectFirst(".ori-chl-date")
+		val uploadDate = dateEl?.attr("data-ts")?.toLongOrNull()?.times(SECOND_MILLIS)
+			?: parseUploadDate(dateEl?.attr("title"))
+		return MangaChapter(
+			id = generateUid(href),
+			title = chapterTitle,
+			number = number,
+			volume = 0,
+			url = href + stylePage,
+			uploadDate = uploadDate,
+			source = source,
+			scanlator = null,
+			branch = null,
+		)
 	}
 
 	private fun parseUploadDate(raw: String?): Long {
